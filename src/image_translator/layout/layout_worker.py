@@ -3,11 +3,14 @@ Hi-SAM Layout Detection Worker with FastAPI + BaseWorker
 Receives images, detects text layout, assigns OCR words to layout structure.
 """
 
+import os
+# 6G 显存适配：必须在 torch 初始化 CUDA 之前设置，消显存碎片（1.3GB reserved 碎片否则满足不了 450MB 连续分配）
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import json
 import numpy as np
 import torch
 import cv2
-import os
 import tempfile
 from pathlib import Path
 from fastapi import FastAPI, File, UploadFile, HTTPException, Form
@@ -50,11 +53,11 @@ class BaseWorker(ABC):
 # 🧠 Hi-SAM Layout Worker Implementation
 # ======================================================
 class LayoutConfig(BaseModel):
-    model_type: str = "vit_l"
-    checkpoint: str = "/app/pretrained_checkpoint/hi_sam_l.pth"
-    device: str = "cuda"
-    total_points: int = 1500
-    batch_points: int = 100
+    model_type: str = os.getenv("LAYOUT_MODEL_TYPE", "vit_l")
+    checkpoint: str = os.getenv("LAYOUT_CHECKPOINT", "/app/pretrained_checkpoint/hi_sam_l.pth")
+    device: str = os.getenv("LAYOUT_DEVICE", "cuda")
+    total_points: int = int(os.getenv("LAYOUT_TOTAL_POINTS", "1500"))
+    batch_points: int = int(os.getenv("LAYOUT_BATCH_POINTS", "100"))
     layout_thresh: float = 0.5
 
 class HiSamLayoutWorker(BaseWorker):
@@ -92,7 +95,7 @@ class HiSamLayoutWorker(BaseWorker):
                 self.hier_det = True
                 self.attn_layers = 1
                 self.prompt_len = 12
-                self.input_size = [1024, 1024]
+                self.input_size = [int(x) for x in os.getenv("LAYOUT_INPUT_SIZE", "1024,1024").split(",")]
 
         args = Args(cfg)
         seed = 42
@@ -103,6 +106,11 @@ class HiSamLayoutWorker(BaseWorker):
         self.hisam_model = model_registry[args.model_type](args)
         self.hisam_model.eval()
         self.hisam_model.to(args.device)
+        # 6G 显存适配：全模型转 fp16（峰值 ~5.8G→~3.6G），prompt_encoder / auto_mask_generator 已做 dtype 对齐
+        if args.device == "cuda" and os.getenv("LAYOUT_FP16", "1") == "1":
+            self.hisam_model = self.hisam_model.half()
+            print("[layout] full model cast to fp16 (6GB GPU fit)", flush=True)
+        print(f"[layout] PYTORCH_CUDA_ALLOC_CONF={os.environ.get('PYTORCH_CUDA_ALLOC_CONF')} cuda={torch.cuda.is_available()}", flush=True)
 
         efficient_hisam = args.model_type in ["vit_s", "vit_t"]
         self.amg = AutoMaskGenerator(self.hisam_model, efficient_hisam=efficient_hisam)
@@ -404,12 +412,19 @@ async def detect_layout(file: UploadFile = File(...), ocr_results_json: str = Fo
 
         ocr_results = json.loads(ocr_results_json)
         input_data = {"image": image, "ocr_results": ocr_results}
-        result = worker.process(input_data)
+        # inference_mode 不构建 autograd 图，降低推理期显存峰值
+        with torch.inference_mode():
+            result = worker.process(input_data)
         return JSONResponse(content={"success": True, **result})
 
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        # 每次请求后归还 caching allocator 持有的空闲显存：本平台不支持
+        # expandable_segments，若不释放，峰值显存会被持续持有，下一次请求 OOM。
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 @app.get("/")
@@ -418,4 +433,5 @@ async def root():
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8005, log_level="debug")
+    # 绑 127.0.0.1：避免与本机其他程序的出站连接（占用同端口作源端口）在 0.0.0.0 上冲突
+    uvicorn.run(app, host=os.getenv("WORKER_HOST", "127.0.0.1"), port=8005, log_level="debug", reload=False)
