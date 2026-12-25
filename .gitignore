@@ -228,3 +228,10 @@ models/
 uploads/
 outputs/
 
+# Local development / generated artifacts (never commit)
+_local_setup/
+output/
+pretrained_checkpoint/
+verify/
+logs/
+

@@ -8,6 +8,8 @@ from fastapi.responses import JSONResponse
 from simple_lama_inpainting import SimpleLama
 from PIL import Image, ImageDraw
 import numpy as np
+from scipy import ndimage
+import torch
 import io, json, base64, traceback, os, uvicorn
 from abc import ABC, abstractmethod
 from typing import Dict, Any, List
@@ -35,8 +37,11 @@ class BaseWorker(ABC):
 # ======================================================
 class InpaintWorker(BaseWorker):
     def __init__(self):
-        self.model = SimpleLama()
-        print("✅ SimpleLama model initialized")
+        # 本机只有 6G 显存且已被 layout（Hi-SAM）占用，inpainter 强制走 CPU，
+        # 避免与 layout 抢显存导致 CUDA OOM。可用 INPAINT_DEVICE 覆盖。
+        device = torch.device(os.getenv("INPAINT_DEVICE", "cpu"))
+        self.model = SimpleLama(device=device)
+        print(f"✅ SimpleLama model initialized on {device}")
 
     # --------------------------
     # Validation
@@ -72,6 +77,14 @@ class InpaintWorker(BaseWorker):
                     draw.rectangle([x_min, y_min, x_max, y_max], fill=255)
                 except Exception:
                     continue
+
+        # 膨胀 mask：OCR 框常偏紧，字母下伸/边缘未被覆盖会留下擦除残留
+        # （在译图里表现为多余的深色小点，被误认成「圆点」）。向外扩张若干像素确保擦净。
+        dilate = int(os.getenv("INPAINT_MASK_DILATE", "10"))
+        if dilate > 0:
+            arr = np.array(mask) > 0
+            arr = ndimage.binary_dilation(arr, iterations=dilate)
+            mask = Image.fromarray((arr * 255).astype(np.uint8), mode="L")
 
         return self.model(image, mask)
 
